@@ -128,10 +128,14 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      # Read-only: this job runs outside the poc-azure lock, so it must not change configuration
+      # (running configure.sh here once raced a newer deployment).
       - name: Wait for ingestion, then correlate
         run: |
           sleep 300
-          scripts/configure.sh
+          ID=$(az resource list -g "$AZURE_RESOURCE_GROUP" --resource-type Microsoft.Insights/components --query "[0].id" -o tsv)
+          APP_ID=$(az resource show --ids "$ID" --query properties.AppId -o tsv)
+          printf 'APPINSIGHTS_APP_ID=%s\n' "$APP_ID" > .env.test
           tests/telemetry-check.sh
           cat tests/results/*-telemetry.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
