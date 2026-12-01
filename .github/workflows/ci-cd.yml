@@ -1,0 +1,143 @@
+# CI on every push / PR. On push to main: deploy to Azure and run acceptance tests T01-T08.
+# Azure auth is OIDC federation bound to the "poc" GitHub environment, which only main may use.
+# Fork PRs and other branches never get Azure credentials.
+name: ci-cd
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['**.md']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/mock-backend/package-lock.json
+
+      - name: Mock backend unit tests
+        working-directory: src/mock-backend
+        run: npm ci --no-audit --no-fund && npm test
+
+      - name: Bicep build
+        env:
+          AZURE_LOCATION: northeurope
+          APIM_NAME: ci-validate
+          APIM_PUBLISHER_EMAIL: ci@example.com
+        run: |
+          az bicep install
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+          az bicep build --file infra/empty.bicep --stdout > /dev/null
+          az bicep build-params --file infra/parameters/test.bicepparam --stdout > /dev/null
+
+      - name: APIM policy XML well-formed
+        run: python3 -c "import sys, xml.dom.minidom as m; [m.parse(f) for f in sys.argv[1:]]" apim/policies/*.xml
+
+      - name: Script syntax
+        run: |
+          for f in scripts/*.sh tests/*.sh; do bash -n "$f"; done
+          node --check tests/acceptance.mjs
+
+  deploy:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: poc
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: poc-azure
+      cancel-in-progress: false
+    env:
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      APIM_NAME: ${{ vars.APIM_NAME }}
+      APIM_SKU: ${{ vars.APIM_SKU }}
+      APIM_PUBLISHER_EMAIL: ${{ secrets.APIM_PUBLISHER_EMAIL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy infrastructure, mock backends, APIM configuration
+        run: scripts/deploy.sh --yes --skip-tests
+
+      - name: Acceptance tests T01-T08
+        run: tests/run-all.sh
+
+      - name: Results summary
+        if: always()
+        run: cat tests/results/run-*.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "No results produced." >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-results
+          path: |
+            tests/results/run-*.md
+            tests/results/run-*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  telemetry:
+    # App Insights ingestion lags; correlate the run's request IDs a few minutes later.
+    needs: deploy
+    if: always() && needs.deploy.result != 'skipped'
+    runs-on: ubuntu-latest
+    environment: poc
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      APIM_NAME: ${{ vars.APIM_NAME }}
+      APIM_PUBLISHER_EMAIL: ${{ secrets.APIM_PUBLISHER_EMAIL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: acceptance-results
+          path: tests/results
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Wait for ingestion, then correlate
+        run: |
+          sleep 300
+          scripts/configure.sh
+          tests/telemetry-check.sh
+          cat tests/results/*-telemetry.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: telemetry
+          path: tests/results/*-telemetry.md
+          if-no-files-found: ignore
+          retention-days: 30

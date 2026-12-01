@@ -1,0 +1,38 @@
+# Manual teardown. Empties the POC resource group (keeps the group so the pipeline's
+# RG-scoped role assignment survives for the next deploy).
+name: destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type DESTROY to delete all POC resources'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  destroy:
+    if: inputs.confirm == 'DESTROY' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: poc
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: poc-azure
+      cancel-in-progress: false
+    env:
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      APIM_NAME: ${{ vars.APIM_NAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - run: scripts/destroy.sh --yes --keep-rg

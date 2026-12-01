@@ -1,0 +1,18 @@
+# secrets / local config
+.env
+.env.*
+!.env.example
+*.publishsettings
+local.settings.json
+
+# build output
+.build/
+node_modules/
+*.zip
+infra/**/*.json
+
+# test artefacts that may contain IDs only; keep committed results under docs/ if wanted
+tests/results/.telemetry-query.json
+
+# customer brief - kept local only
+PLAN.md

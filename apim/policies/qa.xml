@@ -1,0 +1,104 @@
+<!--
+  QA entry API policy.
+    primary (authoritative, synchronous)   : backend entity  "qa-primary"   -> QA
+    paired  (mirror, one-way, best-effort) : named value     "qa2-base-url" -> QA2
+  The caller only ever receives the QA response. The mirror is dispatched with
+  send-one-way-request, whose outcome is not observable in this pipeline.
+  Names are environment-specific on purpose: deploying this file to the UAT gateway fails
+  (missing named value / backend) instead of silently cross-routing QA traffic.
+-->
+<policies>
+  <inbound>
+    <base />
+    <!-- Correlation: preserve the caller's ID, otherwise generate one at the APIM boundary. -->
+    <set-variable name="correlationId" value="@{
+      var c = context.Request.Headers.GetValueOrDefault(&quot;x-correlation-id&quot;, &quot;&quot;).Trim();
+      return string.IsNullOrEmpty(c) ? context.RequestId.ToString() : (c.Length > 128 ? c.Substring(0, 128) : c);
+    }" />
+    <set-header name="x-correlation-id" exists-action="override">
+      <value>@((string)context.Variables[&quot;correlationId&quot;])</value>
+    </set-header>
+    <!-- Buffer the body so the identical payload can go to both primary and mirror. -->
+    <set-variable name="mirrorBody" value="@(context.Request.Body != null ? context.Request.Body.As&lt;string&gt;(preserveContent: true) : string.Empty)" />
+    <set-variable name="mirrorDispatchUtc" value="@(DateTime.UtcNow.ToString(&quot;o&quot;))" />
+    <!-- Mirror to QA2. mode="new" with an explicit header allow-list: the caller's
+         subscription key / Authorization header are NOT forwarded to the paired environment. -->
+    <send-one-way-request mode="new">
+      <set-url>@{
+        var p = context.Request.OriginalUrl.Path;
+        var apiPath = &quot;/&quot; + context.Api.Path.Trim('/');
+        var i = p.ToLowerInvariant().IndexOf(apiPath.ToLowerInvariant());
+        var suffix = i &gt;= 0 ? p.Substring(i + apiPath.Length) : p;
+        return &quot;{{qa2-base-url}}&quot; + suffix + context.Request.OriginalUrl.QueryString;
+      }</set-url>
+      <set-method>@(context.Request.Method)</set-method>
+      <set-header name="Content-Type" exists-action="override">
+        <value>@(context.Request.Headers.GetValueOrDefault(&quot;Content-Type&quot;, &quot;application/json&quot;))</value>
+      </set-header>
+      <set-header name="x-correlation-id" exists-action="override">
+        <value>@((string)context.Variables[&quot;correlationId&quot;])</value>
+      </set-header>
+      <set-header name="x-poc-mirror-of" exists-action="override">
+        <value>QA</value>
+      </set-header>
+      <!-- POC-only test controls; harmless if absent (empty value). -->
+      <set-header name="x-poc-fail" exists-action="override">
+        <value>@(context.Request.Headers.GetValueOrDefault(&quot;x-poc-fail&quot;, &quot;&quot;))</value>
+      </set-header>
+      <set-header name="x-poc-delay" exists-action="override">
+        <value>@(context.Request.Headers.GetValueOrDefault(&quot;x-poc-delay&quot;, &quot;&quot;))</value>
+      </set-header>
+      <set-header name="x-functions-key" exists-action="override">
+        <value>{{mock-func-key}}</value>
+      </set-header>
+      <set-body>@((string)context.Variables[&quot;mirrorBody&quot;])</set-body>
+    </send-one-way-request>
+    <!-- Authoritative primary. Credentials come from the backend entity. -->
+    <set-backend-service backend-id="qa-primary" />
+    <set-variable name="primaryDispatchUtc" value="@(DateTime.UtcNow.ToString(&quot;o&quot;))" />
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+    <set-header name="x-correlation-id" exists-action="override">
+      <value>@((string)context.Variables[&quot;correlationId&quot;])</value>
+    </set-header>
+    <trace source="paired-replication" severity="information">
+      <message>@(new JObject(
+        new JProperty(&quot;event&quot;, &quot;paired-replication&quot;),
+        new JProperty(&quot;correlationId&quot;, (string)context.Variables[&quot;correlationId&quot;]),
+        new JProperty(&quot;operation&quot;, context.Operation.Id),
+        new JProperty(&quot;primaryEnv&quot;, &quot;QA&quot;),
+        new JProperty(&quot;pairedEnv&quot;, &quot;QA2&quot;),
+        new JProperty(&quot;mirrorDispatchUtc&quot;, (string)context.Variables[&quot;mirrorDispatchUtc&quot;]),
+        new JProperty(&quot;primaryDispatchUtc&quot;, (string)context.Variables[&quot;primaryDispatchUtc&quot;]),
+        new JProperty(&quot;primaryStatus&quot;, context.Response.StatusCode),
+        new JProperty(&quot;gatewayElapsedMs&quot;, context.Elapsed.TotalMilliseconds),
+        new JProperty(&quot;mirrorState&quot;, &quot;dispatched-one-way; outcome not observable in pipeline&quot;)
+      ).ToString(Newtonsoft.Json.Formatting.None))</message>
+      <metadata name="correlationId" value="@((string)context.Variables[&quot;correlationId&quot;])" />
+    </trace>
+  </outbound>
+  <on-error>
+    <base />
+    <set-header name="x-correlation-id" exists-action="override">
+      <value>@(context.Variables.GetValueOrDefault&lt;string&gt;(&quot;correlationId&quot;, context.RequestId.ToString()))</value>
+    </set-header>
+    <trace source="paired-replication" severity="error">
+      <message>@(new JObject(
+        new JProperty(&quot;event&quot;, &quot;paired-replication-error&quot;),
+        new JProperty(&quot;correlationId&quot;, context.Variables.GetValueOrDefault&lt;string&gt;(&quot;correlationId&quot;, &quot;&quot;)),
+        new JProperty(&quot;operation&quot;, context.Operation != null ? context.Operation.Id : &quot;&quot;),
+        new JProperty(&quot;primaryEnv&quot;, &quot;QA&quot;),
+        new JProperty(&quot;pairedEnv&quot;, &quot;QA2&quot;),
+        new JProperty(&quot;mirrorDispatchUtc&quot;, context.Variables.GetValueOrDefault&lt;string&gt;(&quot;mirrorDispatchUtc&quot;, &quot;not-dispatched&quot;)),
+        new JProperty(&quot;errorSource&quot;, context.LastError.Source),
+        new JProperty(&quot;errorReason&quot;, context.LastError.Reason),
+        new JProperty(&quot;gatewayElapsedMs&quot;, context.Elapsed.TotalMilliseconds)
+      ).ToString(Newtonsoft.Json.Formatting.None))</message>
+      <metadata name="correlationId" value="@(context.Variables.GetValueOrDefault&lt;string&gt;(&quot;correlationId&quot;, &quot;&quot;))" />
+    </trace>
+  </on-error>
+</policies>

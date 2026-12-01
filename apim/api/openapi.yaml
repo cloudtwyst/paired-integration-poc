@@ -1,0 +1,58 @@
+openapi: 3.0.1
+info:
+  title: Sample Integration API (POC)
+  description: >-
+    Neutral stand-in for an existing integration API called by MuleSoft. Paths are relative to the
+    API path `integration/v1`. Synthetic test payloads only.
+  version: '1'
+paths:
+  /orders/returns:
+    post:
+      operationId: orderReturns
+      summary: Submit an order return
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrderEvent' }
+      responses:
+        '200': { description: Accepted by the primary backend, content: { application/json: { schema: { $ref: '#/components/schemas/Ack' } } } }
+        '503': { description: Primary backend unavailable }
+  /orders/status:
+    post:
+      operationId: orderStatus
+      summary: Update order status
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrderEvent' }
+      responses:
+        '200': { description: Accepted by the primary backend, content: { application/json: { schema: { $ref: '#/components/schemas/Ack' } } } }
+        '503': { description: Primary backend unavailable }
+  /orders/acknowledgements:
+    post:
+      operationId: orderAcknowledgements
+      summary: Add or update an order acknowledgement
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrderEvent' }
+      responses:
+        '200': { description: Accepted by the primary backend, content: { application/json: { schema: { $ref: '#/components/schemas/Ack' } } } }
+        '503': { description: Primary backend unavailable }
+components:
+  schemas:
+    OrderEvent:
+      type: object
+      properties:
+        orderNumber: { type: string, example: POC-10001 }
+        status: { type: string, example: RETURNED }
+        correlationId: { type: string, example: poc-correlation-10001 }
+    Ack:
+      type: object
+      properties:
+        accepted: { type: boolean }
+        backend: { type: string, example: QA }
+        correlationId: { type: string }

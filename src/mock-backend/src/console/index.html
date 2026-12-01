@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paired Replication Console</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --ink: #1b1f24; --muted: #5d6673; --line: #dde1e6;
+    --accent: #2563eb; --ok: #15803d; --ok-bg: #dcfce7; --bad: #b91c1c; --bad-bg: #fee2e2;
+    --warn: #a16207; --warn-bg: #fef9c3; --idle: #eef1f4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --panel: #171b21; --ink: #e6e9ed; --muted: #97a1ad; --line: #2a3038;
+      --accent: #60a5fa; --ok: #4ade80; --ok-bg: #12301d; --bad: #f87171; --bad-bg: #3a1616;
+      --warn: #facc15; --warn-bg: #3a3212; --idle: #20252c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 20px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 2px; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 10px; }
+  .sub { color: var(--muted); margin: 0 0 18px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  select, textarea, button { font: inherit; color: inherit; }
+  select, textarea { width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px; }
+  textarea { font-family: ui-monospace, Consolas, monospace; font-size: 12px; min-height: 64px; resize: vertical; }
+  .buttons { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  button { border: 1px solid var(--accent); background: var(--accent); color: #fff; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-weight: 600; }
+  button.secondary { background: transparent; color: var(--accent); }
+  button:disabled { opacity: .5; cursor: progress; }
+  .flow { display: grid; grid-template-columns: 1fr auto 1fr auto 1.4fr; align-items: center; gap: 10px; }
+  .node { border: 1px solid var(--line); border-radius: 8px; padding: 10px; text-align: center; background: var(--idle); }
+  .node b { display: block; }
+  .node small { color: var(--muted); }
+  .arrow { color: var(--muted); font-size: 18px; }
+  .targets { display: grid; gap: 8px; }
+  .lanes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .lane { border: 1px solid var(--line); border-radius: 8px; padding: 10px; min-height: 120px; background: var(--idle); }
+  .lane h3 { margin: 0; font-size: 15px; display: flex; justify-content: space-between; align-items: baseline; }
+  .role { font-size: 11px; font-weight: 500; color: var(--muted); }
+  .count { font-size: 26px; font-weight: 700; margin: 4px 0; }
+  .rcpt { font-size: 12px; border-top: 1px dashed var(--line); padding-top: 6px; margin-top: 6px; word-break: break-all; }
+  .tag { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+  .t-ok { background: var(--ok-bg); color: var(--ok); } .t-bad { background: var(--bad-bg); color: var(--bad); } .t-warn { background: var(--warn-bg); color: var(--warn); }
+  .lane.primary { border-color: var(--accent); } .lane.paired { border-style: dashed; border-color: var(--accent); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 13px; }
+  .kv dt { color: var(--muted); } .kv dd { margin: 0; word-break: break-all; }
+  code, pre { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; overflow: auto; max-height: 180px; margin: 6px 0 0; }
+  ul.checks { list-style: none; padding: 0; margin: 0; }
+  ul.checks li { padding: 4px 0; display: flex; gap: 8px; }
+  .mark { width: 18px; text-align: center; font-weight: 700; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .pending { color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  .status { color: var(--muted); font-size: 13px; margin-left: 6px; align-self: center; }
+  .banner { padding: 10px 12px; border-radius: 8px; margin-bottom: 16px; }
+  @media (max-width: 760px) {
+    .lanes { grid-template-columns: repeat(2, 1fr); } .grid2 { grid-template-columns: 1fr; }
+    .flow { grid-template-columns: 1fr; } .arrow { transform: rotate(90deg); justify-self: center; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Paired Replication Console</h1>
+  <p class="sub">Acts as the MuleSoft caller: sends a synthetic request through APIM and shows which backends received it. The caller should only ever see the primary's response.</p>
+  <div id="banner"></div>
+
+  <section class="panel">
+    <h2>Send</h2>
+    <div class="controls">
+      <div><label for="env">Gateway</label><select id="env"></select></div>
+      <div><label for="op">Operation</label><select id="op"></select></div>
+      <div><label for="scenario">Scenario</label><select id="scenario"></select></div>
+      <div><label for="payload">Payload (JSON, optional; correlationId is added)</label><textarea id="payload" placeholder='{"orderNumber":"POC-10001","status":"RETURNED"}'></textarea></div>
+    </div>
+    <div class="buttons">
+      <button id="send">Send one request</button>
+      <button id="runall" class="secondary">Run all scenarios</button>
+      <span class="status" id="status"></span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Path</h2>
+    <div class="flow">
+      <div class="node"><b>Caller</b><small>this console (MuleSoft simulator)</small></div>
+      <div class="arrow">→</div>
+      <div class="node" id="gwnode"><b>APIM</b><small id="gwname">-</small></div>
+      <div class="arrow">→</div>
+      <div class="targets">
+        <div class="node" id="pnode"><b id="pname">Primary</b><small>synchronous, authoritative: its response goes back to the caller</small></div>
+        <div class="node" id="mnode" style="border-style:dashed"><b id="mname">Paired</b><small>one-way mirror: response discarded</small></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>What each backend received <span id="cid" class="role"></span></h2>
+    <div class="lanes" id="lanes"></div>
+  </section>
+
+  <section class="grid2">
+    <div class="panel">
+      <h2>Caller result</h2>
+      <dl class="kv" id="caller"><dt>-</dt><dd>Send a request to start.</dd></dl>
+      <details><summary class="role">Request sent</summary><pre id="reqsent">-</pre></details>
+    </div>
+    <div class="panel">
+      <h2>Checks</h2>
+      <ul class="checks" id="checks"><li class="pending">No run yet.</li></ul>
+    </div>
+  </section>
+
+  <section class="panel" id="suite" hidden>
+    <h2>Scenario run</h2>
+    <table><thead><tr><th>Scenario</th><th>Correlation ID</th><th>Caller</th><th>Latency</th><th>Primary</th><th>Paired</th><th>Result</th></tr></thead><tbody id="suiterows"></tbody></table>
+  </section>
+</main>
+<script>
+(() => {
+  const BACKENDS = ['QA', 'QA2', 'UAT', 'UAT2'];
+  const code = new URLSearchParams(location.search).get('code') || '';
+  const base = location.pathname.replace(/\/poc\/console.*$/, '');
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const api = async (path, opts) => {
+    const url = `${base}${path}${path.includes('?') ? '&' : '?'}code=${encodeURIComponent(code)}`;
+    const res = await fetch(url, opts);
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `${res.status} ${res.statusText}`);
+    return body;
+  };
+  let cfg;
+
+  function setStatus(t) { $('status').textContent = t; }
+  function busy(b) { $('send').disabled = b; $('runall').disabled = b; }
+
+  function renderLanes(env, rs) {
+    const paired = cfg.pairs[env];
+    $('lanes').innerHTML = BACKENDS.map((b) => {
+      const mine = rs.filter((r) => r.backend === b);
+      const role = b === env ? 'primary' : b === paired ? 'paired (mirror)' : 'should stay at 0';
+      const cls = b === env ? 'primary' : b === paired ? 'paired' : '';
+      const items = mine.map((r) => `<div class="rcpt">
+          <span class="tag ${r.outcome === 'accepted' ? 't-ok' : 't-bad'}">${esc(r.outcome)}</span>
+          ${r.delayMs ? `<span class="tag t-warn">delayed ${r.delayMs / 1000}s</span>` : ''}
+          ${r.mirrorOf ? `<span class="tag t-warn">mirror of ${esc(r.mirrorOf)}</span>` : ''}<br>
+          ${esc(new Date(r.receivedAt).toLocaleTimeString())} · ${esc(r.operation)}<br>
+          <code>sha256 ${esc(r.bodySha256.slice(0, 16))}…</code></div>`).join('');
+      return `<div class="lane ${cls}"><h3>${b}<span class="role">${role}</span></h3><div class="count">${mine.length}</div>${items}</div>`;
+    }).join('');
+  }
+
+  function renderCaller(d) {
+    const c = d.caller;
+    $('caller').innerHTML = `
+      <dt>HTTP status</dt><dd><span class="tag ${c.status === 200 ? 't-ok' : 't-bad'}">${c.status || 'no response'}</span></dd>
+      <dt>Answered by</dt><dd><b>${esc(c.body?.backend ?? '-')}</b></dd>
+      <dt>Latency</dt><dd>${c.latencyMs} ms</dd>
+      <dt>Correlation ID</dt><dd><code>${esc(d.correlationId)}</code></dd>
+      <dt>Response body</dt><dd><pre>${esc(typeof c.body === 'string' ? c.body : JSON.stringify(c.body, null, 2))}</pre></dd>`;
+    $('reqsent').textContent = `${d.request.method} ${d.request.url}\n` +
+      Object.entries(d.request.controlHeaders).map(([k, v]) => `${k}: ${v}`).join('\n') +
+      `\nOcp-Apim-Subscription-Key: (held server-side)\n\n${JSON.stringify(d.request.payload, null, 2)}`;
+  }
+
+  function evaluate(d, rs) {
+    const P = d.env, M = d.paired, others = BACKENDS.filter((b) => b !== P && b !== M);
+    const n = (b) => rs.filter((r) => r.backend === b).length;
+    const p = rs.find((r) => r.backend === P), m = rs.find((r) => r.backend === M);
+    const c = d.caller, s = d.scenario, out = [];
+    const add = (name, ok, info = false) => out.push({ name, ok, info });
+    if (s === 'primary-down') {
+      add(`Caller gets ${P}'s failure (503)`, c.status === 503);
+      add(`Failure came from ${P}, not ${M}`, c.body?.backend === P);
+    } else {
+      add(`Caller gets ${P}'s response (200)`, c.status === 200 && c.body?.backend === P);
+    }
+    add(`${P} received exactly once`, n(P) === 1);
+    if (s === 'normal') add(`${M} received the mirror`, n(M) === 1 && m?.outcome === 'accepted');
+    if (s === 'paired-down') add(`${M} failed (simulated) without affecting the caller`, m?.outcome === 'simulated-failure' && c.status === 200);
+    if (s === 'paired-slow') {
+      add(`Caller not held up by slow ${M} (< 5 s)`, c.latencyMs < 5000);
+      add(`${M} mirror arrived (delayed ${cfg.slowMs / 1000} s)`, m?.delayMs === cfg.slowMs);
+    }
+    if (s === 'primary-down') add(`${M} still received the mirror (observation)`, !!m, true);
+    if (p && m) add('Identical payload at primary and paired (hash)', p.bodySha256 === m.bodySha256);
+    add(`${others.join(' / ')} untouched`, others.every((b) => n(b) === 0));
+    return out;
+  }
+
+  function renderChecks(checks, done) {
+    $('checks').innerHTML = checks.map((k) => {
+      const cls = k.ok ? 'ok' : done && !k.info ? 'bad' : 'pending';
+      const mark = k.ok ? '✓' : done && !k.info ? '✗' : '…';
+      return `<li><span class="mark ${cls}">${mark}</span><span>${esc(k.name)}</span></li>`;
+    }).join('');
+  }
+
+  async function runOne(env, operation, scenario, payload) {
+    $('pname').textContent = `${env} (primary)`; $('mname').textContent = `${cfg.pairs[env]} (paired)`;
+    $('gwname').textContent = cfg.gateways[env] ? new URL(cfg.gateways[env]).host : env;
+    setStatus(`Sending ${scenario} via ${env}…`);
+    const d = await api('/poc/send', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ env, operation, scenario, payload }) });
+    $('cid').textContent = d.correlationId;
+    renderCaller(d);
+    const P = d.env, M = d.paired;
+    const deadline = Date.now() + (scenario === 'paired-slow' ? cfg.slowMs + 15000 : 15000);
+    let rs = [];
+    while (Date.now() < deadline) {
+      rs = (await api(`/poc/receipts?correlationId=${encodeURIComponent(d.correlationId)}`)).receipts;
+      renderLanes(env, rs); renderChecks(evaluate(d, rs), false);
+      if (rs.some((r) => r.backend === P) && rs.some((r) => r.backend === M)) break;
+      setStatus(`Waiting for backends… ${Math.max(0, Math.round((deadline - Date.now()) / 1000))} s`);
+      await sleep(1500);
+    }
+    setStatus('Settling (checking nothing else arrives)…');
+    await sleep(3000);
+    rs = (await api(`/poc/receipts?correlationId=${encodeURIComponent(d.correlationId)}`)).receipts;
+    renderLanes(env, rs);
+    const checks = evaluate(d, rs);
+    renderChecks(checks, true);
+    const pass = checks.every((k) => k.ok || k.info);
+    setStatus(pass ? 'Done: all checks passed' : 'Done: some checks failed');
+    return { d, rs, checks, pass };
+  }
+
+  async function guarded(fn) {
+    busy(true);
+    try { await fn(); } catch (e) { setStatus(`Error: ${e.message}`); } finally { busy(false); }
+  }
+
+  $('send').onclick = () => guarded(() => runOne($('env').value, $('op').value, $('scenario').value, $('payload').value));
+
+  $('runall').onclick = () => guarded(async () => {
+    $('suite').hidden = false; $('suiterows').innerHTML = '';
+    const env = $('env').value;
+    for (const scenario of Object.keys(cfg.scenarios)) {
+      const r = await runOne(env, $('op').value, scenario, $('payload').value);
+      const n = (b) => r.rs.filter((x) => x.backend === b);
+      const m = n(r.d.paired)[0];
+      $('suiterows').insertAdjacentHTML('beforeend', `<tr>
+        <td>${esc(cfg.scenarios[scenario])}</td><td><code>${esc(r.d.correlationId)}</code></td>
+        <td>${r.d.caller.status} · ${esc(r.d.caller.body?.backend ?? '-')}</td><td>${r.d.caller.latencyMs} ms</td>
+        <td>${esc(r.d.env)}: ${n(r.d.env).length}</td><td>${esc(r.d.paired)}: ${n(r.d.paired).length}${m ? ` (${esc(m.outcome)})` : ''}</td>
+        <td><span class="tag ${r.pass ? 't-ok' : 't-bad'}">${r.pass ? 'PASS' : 'FAIL'}</span></td></tr>`);
+    }
+    setStatus('Scenario run complete');
+  });
+
+  (async () => {
+    try {
+      cfg = await api('/poc/config');
+    } catch (e) {
+      $('banner').innerHTML = `<div class="banner t-bad">Could not load configuration: ${esc(e.message)}. Open this page with <code>?code=&lt;function key&gt;</code>.</div>`;
+      busy(true); return;
+    }
+    $('env').innerHTML = Object.entries(cfg.pairs).map(([p, m]) => `<option value="${p}">${p} → mirror to ${m}</option>`).join('');
+    $('op').innerHTML = cfg.operations.map((o) => `<option>${o}</option>`).join('');
+    $('scenario').innerHTML = Object.entries(cfg.scenarios).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('');
+    if (!cfg.gateways.QA || !cfg.gateways.UAT) $('banner').innerHTML = '<div class="banner t-warn">Gateways not configured yet; run scripts/configure.sh.</div>';
+    renderLanes('QA', []);
+  })();
+})();
+</script>
+</body>
+</html>
