@@ -1,11 +1,11 @@
 <!--
-  QA entry API policy.
+  Product "qa" policy. Applies to requests made with a key from the "mulesoft-qa" subscription.
     primary (authoritative, synchronous)   : backend entity  "qa-primary"   -> QA
     paired  (mirror, one-way, best-effort) : named value     "qa2-base-url" -> QA2
   The caller only ever receives the QA response. The mirror is dispatched with
   send-one-way-request, whose outcome is not observable in this pipeline.
-  Names are environment-specific on purpose: deploying this file to the UAT gateway fails
-  (missing named value / backend) instead of silently cross-routing QA traffic.
+  Backend, named-value and environment names are spelled out per environment (no shared
+  variables), so this file can only ever route to QA / QA2.
 -->
 <policies>
   <inbound>

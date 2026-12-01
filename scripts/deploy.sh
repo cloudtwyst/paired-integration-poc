@@ -22,8 +22,9 @@ cat <<EOF
   Target subscription : $SUBSCRIPTION_NAME ($AZURE_SUBSCRIPTION_ID)
   Resource group      : $AZURE_RESOURCE_GROUP $(rg_exists && echo "(exists)" || echo "(will be created, tagged purpose=$POC_TAG_VALUE)")
   Region              : $AZURE_LOCATION
-  Resources           : APIM ${APIM_NAME}-qa, ${APIM_NAME}-uat ($APIM_SKU)
-                        Function App + Y1 plan + storage account (mock QA/QA2/UAT/UAT2)
+  Resources           : APIM ${APIM_NAME}-np ($APIM_SKU), products qa + uat
+                        Key Vault (access policies: APIM + Function identities, read-only)
+                        Function App + Y1 plan + storage account (mock QA/QA2/UAT/UAT2, test console)
                         Log Analytics workspace + Application Insights
 
 EOF
@@ -52,8 +53,17 @@ az group create -n "$AZURE_RESOURCE_GROUP" -l "$AZURE_LOCATION" \
   --tags purpose="$POC_TAG_VALUE" delete-after-test=true -o none
 
 log "Infrastructure (APIM Consumption creation usually takes a few minutes)"
-az deployment group create -g "$AZURE_RESOURCE_GROUP" -n "$DEPLOYMENT_NAME" \
-  --template-file "$ROOT/infra/main.bicep" --parameters "$ROOT/infra/parameters/test.bicepparam" -o none
+deploy_infra() {
+  az deployment group create -g "$AZURE_RESOURCE_GROUP" -n "$DEPLOYMENT_NAME" \
+    --template-file "$ROOT/infra/main.bicep" --parameters "$ROOT/infra/parameters/test.bicepparam" -o none
+}
+# A freshly created managed identity can take a minute to be usable for Key Vault access
+# (APIM validates its Key Vault named value on creation). Retry once; the deployment is idempotent.
+if ! deploy_infra; then
+  warn "Deployment failed; retrying once in 60 s (identity propagation)"
+  sleep 60
+  deploy_infra
+fi
 
 FUNC_NAME="$(deployment_output functionAppName)"
 

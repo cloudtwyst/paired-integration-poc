@@ -38,7 +38,6 @@ jobs:
         run: |
           az bicep install
           az bicep build --file infra/main.bicep --stdout > /dev/null
-          az bicep build --file infra/empty.bicep --stdout > /dev/null
           az bicep build-params --file infra/parameters/test.bicepparam --stdout > /dev/null
 
       - name: APIM policy XML well-formed

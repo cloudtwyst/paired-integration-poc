@@ -1,0 +1,32 @@
+<!--
+  API-level policy for the single non-prod APIM.
+  The environment comes from the caller's subscription key: each key belongs to exactly one product
+  ("qa" or "uat"), and that product's policy (qa.xml / uat.xml) sets the primary backend and mirror.
+  A request whose key is not in an environment product is rejected here, before any backend is
+  called, so traffic can never fall through to a default or wrong environment.
+-->
+<policies>
+  <inbound>
+    <choose>
+      <when condition="@(context.Product == null || (context.Product.Id != &quot;qa&quot; &amp;&amp; context.Product.Id != &quot;uat&quot;))">
+        <return-response>
+          <set-status code="403" reason="Forbidden" />
+          <set-header name="Content-Type" exists-action="override">
+            <value>application/json</value>
+          </set-header>
+          <set-body>{"error":"subscription key is not assigned to an environment"}</set-body>
+        </return-response>
+      </when>
+    </choose>
+    <base />
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>

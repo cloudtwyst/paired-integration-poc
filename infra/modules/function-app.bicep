@@ -1,5 +1,6 @@
-// One Function App hosting all four mock backends (routes /api/mock/{qa|qa2|uat|uat2}/...).
-// Windows Consumption (Y1): cheapest option that supports zip deploy without remote build.
+// One Function App hosting all four mock backends (routes /api/mock/{qa|qa2|uat|uat2}/...)
+// and the test console (/api/poc/console). Windows Consumption (Y1): cheapest option that
+// supports zip deploy without remote build.
 
 param location string
 param name string
@@ -7,10 +8,12 @@ param storageName string
 param appInsightsConnectionString string
 param tags object
 
-@description('Console settings: API path and the two APIM gateway base URLs.')
+@description('Console settings: API path and the APIM gateway base URL.')
 param apiPath string
-param qaGatewayUrl string
-param uatGatewayUrl string
+param gatewayUrl string
+
+@description('Key Vault holding the per-environment APIM subscription keys (read via Key Vault references).')
+param keyVaultName string
 
 resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: storageName
@@ -34,12 +37,14 @@ resource plan 'Microsoft.Web/serverfarms@2023-12-01' = {
 }
 
 var storageConn = 'DefaultEndpointsProtocol=https;AccountName=${st.name};EndpointSuffix=${environment().suffixes.storage};AccountKey=${st.listKeys().keys[0].value}'
+var kvSecretBase = 'https://${keyVaultName}${environment().suffixes.keyvaultDns}/secrets'
 
 resource site 'Microsoft.Web/sites@2023-12-01' = {
   name: name
   location: location
   tags: tags
   kind: 'functionapp'
+  identity: { type: 'SystemAssigned' }
   properties: {
     serverFarmId: plan.id
     httpsOnly: true
@@ -60,10 +65,12 @@ resource site 'Microsoft.Web/sites@2023-12-01' = {
         // Persistent failure/delay switches (in addition to per-request x-poc-* headers).
         { name: 'FAIL_BACKENDS', value: '' }
         { name: 'DELAY_BACKENDS', value: '' }
-        // Test console. QA_/UAT_SUBSCRIPTION_KEY are added by scripts/configure.sh after APIM exists.
+        // Test console: one gateway; the environment is chosen by which subscription key is used.
         { name: 'API_PATH', value: apiPath }
-        { name: 'QA_GATEWAY_URL', value: qaGatewayUrl }
-        { name: 'UAT_GATEWAY_URL', value: uatGatewayUrl }
+        { name: 'QA_GATEWAY_URL', value: gatewayUrl }
+        { name: 'UAT_GATEWAY_URL', value: gatewayUrl }
+        { name: 'QA_SUBSCRIPTION_KEY', value: '@Microsoft.KeyVault(SecretUri=${kvSecretBase}/apim-sub-key-qa/)' }
+        { name: 'UAT_SUBSCRIPTION_KEY', value: '@Microsoft.KeyVault(SecretUri=${kvSecretBase}/apim-sub-key-uat/)' }
       ]
     }
   }
@@ -71,3 +78,4 @@ resource site 'Microsoft.Web/sites@2023-12-01' = {
 
 output name string = site.name
 output hostName string = site.properties.defaultHostName
+output principalId string = site.identity.principalId

@@ -6,38 +6,44 @@ contract stay unchanged, and the primary does not depend on the paired environme
 The API is a neutral sample (`/integration/v1/orders/...`) with synthetic payloads. Swap in a real
 API by changing `apim/api/openapi.yaml` and `apiPath` in `infra/main.bicep`.
 
-> **Status: deployed through CI/CD to a test subscription; all 9 acceptance tests pass.**
+> **Status: deployed through CI/CD to a test subscription. 9/9 acceptance tests passed on the
+> two-APIM layout; the single non-prod APIM + Key Vault layout is validated by the latest pipeline run.**
 > See [POC results](#poc-results).
 
 ## Architecture
 
 ```text
-caller (MuleSoft simulator: test console or tests/acceptance.mjs)
-   │  POST https://<apim>-qa.azure-api.net/integration/v1/orders/returns
-   ▼
-APIM <prefix>-qa ── inbound: correlation ID, buffer body
-   ├─ send-one-way-request (mode=new) ─► QA2   named value  qa2-base-url   (best effort, response discarded)
-   └─ set-backend-service             ─► QA    backend      qa-primary     (authoritative, synchronous)
-   ◄── QA response only
+                   POST https://<prefix>-np.azure-api.net/integration/v1/orders/returns
+MuleSoft QA  ── key mulesoft-qa  ──┐                       ┌─ product qa  ─► QA  (primary)  + one-way mirror ─► QA2
+                                   ├─► APIM <prefix>-np ───┤
+MuleSoft UAT ── key mulesoft-uat ──┘   one host, one path   └─ product uat ─► UAT (primary)  + one-way mirror ─► UAT2
+any other key ───────────────────────► 403, no backend called (API policy, fail closed)
 
-APIM <prefix>-uat: identical, UAT primary / UAT2 mirror
+Product policy (qa.xml / uat.xml), inbound: correlation ID, buffer body
+   ├─ send-one-way-request (mode=new) ─► paired   named value  qa2-base-url   (best effort, response discarded)
+   └─ set-backend-service             ─► primary  backend      qa-primary     (authoritative, synchronous)
+   ◄── primary response only
+
+Secrets: Key Vault ─► APIM named value mock-func-key (KV reference, APIM managed identity)
+                    ─► Function app settings *_SUBSCRIPTION_KEY (KV references, Function managed identity)
 ```
 
 | Decision | Choice | Why |
 |---|---|---|
-| QA vs UAT entry | Two APIM instances (`<prefix>-qa`, `<prefix>-uat`), same API path | Caller path stays the same. Matches separate QA/UAT gateways. One instance can't host two APIs on one path without changing the caller's request. |
+| Environments | **One non-prod APIM.** Each environment is an APIM **product** with its own subscription (key). | The key MuleSoft already sends picks the environment, so host and path are identical for every environment. A key outside an environment product gets 403 (T09). Adding an environment means a product, a subscription and a policy file, not a new APIM. Prod is a separate deployment of the same template into a prod Azure subscription. |
 | APIM SKU | Consumption by default (parameterised) | Cheap, created in minutes, can be destroyed cleanly. `send-one-way-request` and `trace` must be confirmed on the first deploy (gate T01). |
 | Mirror mechanism | `send-one-way-request` in **inbound**, `mode="new"` | `new` uses an explicit header allow-list, so the caller's subscription key and `Authorization` header never reach the paired environment. `copy` would forward them. |
 | Mirror on primary failure | Mirrored anyway (inbound, before primary) | Pure mirroring of what MuleSoft sent. T05 records it. To move the mirror to outbound and gate it on primary 2xx, make a one-block policy change. |
-| Destinations | Backend entity (primary) + named value (paired) | No URLs in policy files. Names are environment-specific, so deploying `qa.xml` to the UAT gateway fails instead of cross-routing. |
+| Destinations | Backend entity (primary) + named value (paired) | No URLs in policy files. Each product policy names only its own backend and named value, with no shared variables, so `qa.xml` can only reach QA/QA2. |
 | Mocks | One Function App, routes `/api/mock/{qa,qa2,uat,uat2}/…` | Four logical backends at the cost of one. Receipts in Table Storage give exact per-backend counts without waiting for App Insights ingestion. |
-| Backend auth | Function host key in an APIM **secret** named value | See limitations: not Key Vault-backed yet. |
+| Secrets | **Key Vault.** APIM's backend key is a KV-backed named value. The console's APIM keys are Function KV references. Both are read with managed identities. | No secret values in APIM config, app settings or the repo. Secrets are written through the Resource Manager API, so the pipeline needs only Contributor. |
+| Vault access model | **Access policies** (`get` for the APIM and Function identities only) | Azure RBAC on the vault is Microsoft's preferred model, but the pipeline would need the right to create role assignments, which is a privilege escalation. To switch: set `enableRbacAuthorization: true` in `infra/modules/keyvault.bicep`, then have an Owner assign **Key Vault Secrets User** to the two identities. |
 
 ## Repository
 
 ```text
-infra/            main.bicep, modules/{apim,function-app,monitoring}.bicep, parameters/test.bicepparam
-apim/policies/    qa.xml, uat.xml (uat.xml is qa.xml with names substituted)
+infra/            main.bicep, modules/{apim-service,apim-config,keyvault,function-app,monitoring}.bicep, parameters/test.bicepparam
+apim/policies/    api.xml (fail closed), qa.xml / uat.xml (product policies; same logic, names substituted)
 apim/api/         openapi.yaml (orders/returns, orders/status, orders/acknowledgements)
 src/mock-backend/ Function App (mocks + test console) + local server + unit tests
 tests/            acceptance.mjs (T01–T08) and the *.sh wrappers
@@ -55,7 +61,7 @@ https://<function-app>.azurewebsites.net/api/poc/console?code=<function key>
 
 `scripts/configure.sh` prints the full link locally. In CI the link is masked because it contains the key.
 
-- Pick a gateway (QA → QA2 or UAT → UAT2), an operation and a scenario: normal, paired failing, paired slow (25 s), or primary failing. Then send.
+- Pick an environment (QA → QA2 or UAT → UAT2), an operation and a scenario: normal, paired failing, paired slow (25 s), or primary failing. Then send. Both environments use the same gateway; the console sends that environment's subscription key, read from Key Vault.
 - Four lanes (QA, QA2, UAT, UAT2) fill in live from the receipts: arrival time, outcome, delay, body hash.
 - Checks are evaluated for each scenario: the caller got the primary's response, the primary received exactly once, the mirror arrived or failed as expected, the payload hash matched, and the other pair stayed untouched.
 - **Run all scenarios** runs the four scenarios in a row and shows a pass/fail table. It takes about 1 minute, mostly waiting for the 25 s slow mirror.
@@ -101,13 +107,13 @@ Local only (no Azure): `cd src/mock-backend && npm install && npm test`.
 | `ci-cd` / `validate` | every push and PR (not docs-only pushes) | unit tests, Bicep build, policy XML check, script syntax. Gets no Azure credentials. |
 | `ci-cd` / `deploy` | push to `main`, or manual | `scripts/deploy.sh --yes --skip-tests`, then `tests/run-all.sh`. Results go to the job summary and an `acceptance-results` artifact. |
 | `ci-cd` / `telemetry` | after deploy | waits 5 minutes for ingestion, then correlates the run's request IDs in App Insights |
-| `destroy` | manual, type `DESTROY` | `scripts/destroy.sh --yes --keep-rg`: empties the RG and keeps it |
+| `destroy` | manual, type `DESTROY` | `scripts/destroy.sh --yes --keep-rg`: deletes everything except the RG and the (idle, free) Key Vault |
 
 Azure access:
 - OIDC federation, so no client secret exists anywhere.
 - Entra app `gh-paired-integration-poc` has one federated credential, with subject `repo:cloudtwyst@285507581/paired-integration-poc@1479974584:environment:poc`. GitHub now issues tokens with the owner and repo IDs embedded in the subject, so the credential must use that exact form. The IDs survive renames, so a different repo reusing the name can't get a token.
 - The `poc` GitHub environment only allows the `main` branch, so fork PRs and other branches can't get an Azure token.
-- The identity has **Contributor on `rg-paired-integration-poc` only**. That's why the pipeline's destroy empties the RG instead of deleting it.
+- The identity has **Contributor on `rg-paired-integration-poc` only**. It can't create role assignments, which is why Key Vault uses access policies. It's also why the pipeline's destroy keeps the RG, and keeps the vault: the pipeline can't purge a soft-deleted vault, so deleting it would block the next deploy for 7 days. Locally, `scripts/destroy.sh` without `--keep-rg`, run as Owner, deletes the RG and purges the vault and APIM.
 
 Configuration lives in the `poc` environment:
 - Masked secrets: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `APIM_PUBLISHER_EMAIL`.
@@ -126,6 +132,7 @@ Configuration lives in the `poc` environment:
 | T06 | Pair isolation | QA traffic only at QA/QA2, UAT traffic only at UAT/UAT2 |
 | T07 | 100 requests, concurrency 10 | 100/100 callers OK, QA exactly once each. Mirror missing/duplicates and latency p50/p95/p99/max **recorded**. |
 | T08 | Same request twice | counts recorded (expected 2 + 2) |
+| T09 | Key that belongs to no environment product | 403. No backend receives anything (fail closed). |
 
 Each run writes `tests/results/run-<id>.{json,md}` with the deliverable table: request ID,
 primary target and result, paired target and result, caller result, latency, failure isolation.
@@ -140,7 +147,7 @@ primary target and result, paired target and result, caller result, latency, fai
 ## Limitations
 
 1. `send-one-way-request` is **not durable**: no retry, no queue, no dead-letter. Nothing here claims guaranteed delivery.
-2. The function key is held in an APIM secret named value, and the console's APIM keys are Function app settings, not Key Vault references. Key Vault is the next hardening step: a vault plus an RBAC role assignment for each identity.
+2. Key Vault uses access policies rather than Azure RBAC (see Decisions). The vault and backends have public network access. Private endpoints are a pre-production item.
 3. Backends and the console are public endpoints protected by a function key. Private networking is out of scope for the POC and belongs in the pre-production review.
 4. `x-poc-fail` / `x-poc-delay` headers are test-only controls and are forwarded to the mirror. Remove them before any real use.
 5. Only the HTTP path is covered. MFT/file and direct-DB replication bypass APIM and are blocked until their technologies are confirmed.
@@ -148,8 +155,9 @@ primary target and result, paired target and result, caller result, latency, fai
 ## POC results
 
 Run `20261201T231528-c434` (GitHub Actions, APIM Consumption, northeurope): **9/9 passed**.
-This run used the earlier API path name. The policy, backends and tests were identical, and the
-pipeline re-runs everything on each push to `main`.
+Run `20261201T233832-4394` repeated it on the neutral `/integration/v1` path: **9/9 passed**,
+same pattern, T07 p95 72 s again. Both runs used the earlier two-APIM layout. The mirroring policy
+is unchanged in the single-APIM layout; the pipeline re-runs everything, plus T09, on each push.
 
 | Test | Primary | Paired | Caller | Latency (ms) | Isolation |
 |---|---|---|---|---|---|

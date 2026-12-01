@@ -1,11 +1,11 @@
 <!--
-  UAT entry API policy.
+  Product "uat" policy. Applies to requests made with a key from the "mulesoft-uat" subscription.
     primary (authoritative, synchronous)   : backend entity  "uat-primary"   -> UAT
     paired  (mirror, one-way, best-effort) : named value     "uat2-base-url" -> UAT2
   The caller only ever receives the UAT response. The mirror is dispatched with
   send-one-way-request, whose outcome is not observable in this pipeline.
-  Names are environment-specific on purpose: deploying this file to the QA gateway fails
-  (missing named value / backend) instead of silently cross-routing UAT traffic.
+  Backend, named-value and environment names are spelled out per environment (no shared
+  variables), so this file can only ever route to UAT / UAT2.
 -->
 <policies>
   <inbound>

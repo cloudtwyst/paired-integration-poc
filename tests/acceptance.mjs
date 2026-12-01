@@ -304,6 +304,26 @@ T.T08 = {
   },
 };
 
+T.T09 = {
+  name: 'Key without an environment is rejected (fail closed)',
+  async run() {
+    const ck = new Checks();
+    if (!E.NOENV_SUBSCRIPTION_KEY) {
+      ck.add('NOENV_SUBSCRIPTION_KEY configured', false, 'run scripts/configure.sh');
+      return { ck };
+    }
+    const cid = `${PREFIX}-t09`;
+    const r = await callApi('NOENV', { correlationId: cid });
+    ck.add('caller rejected with 403', r.status === 403, r.status);
+    ck.add('no backend answered', r.json?.backend === undefined, r.json?.backend ?? 'none');
+    await sleep(10_000);
+    const c = countBy(await receipts({ correlationId: cid }));
+    ck.add('no backend received anything', ENVS.every((b) => c[b] === 0), JSON.stringify(c));
+    row({ test: 'T09', requestId: cid, primary: 'none', paired: 'none', caller: `${r.status}`, latencyMs: r.ms, isolation: ck.ok ? 'PASS (fail closed)' : 'FAIL' });
+    return { ck, data: { counts: c } };
+  },
+};
+
 // ---------- telemetry correlation ----------
 async function telemetry(resultsFile) {
   const run = JSON.parse(readFileSync(resultsFile, 'utf8'));
