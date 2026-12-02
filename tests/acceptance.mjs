@@ -426,7 +426,7 @@ T.T12 = {
   async run() {
     const ck = new Checks();
     const base = await baselineBurst();
-    const prefix = `${PREFIX}-t12-`;
+    const prefix = `${PREFIX}-t12-burst-`; // distinct from the t12-probe-*/t12-restore-* IDs
     let b, probe, rc;
     // 192.0.2.0/24 is TEST-NET-1 (RFC 5737): never routed, so connections hang instead of being refused.
     await withPairedOverride('https://192.0.2.1/blackhole', ck, 't12', async () => {
