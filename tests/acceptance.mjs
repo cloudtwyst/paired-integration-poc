@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Acceptance tests T01-T08 against the deployed POC (see README "Acceptance tests").
+// Acceptance tests T01-T12 against the deployed POC (see README "Acceptance tests").
+// T10-T12 test failure isolation under load: a 100-request burst while QA2 is slow, failing or
+// dropping packets, compared with a healthy burst, using gateway timing headers from the policy.
 //   node tests/acceptance.mjs T01 T02 ...        run selected tests (default: all)
 //   node tests/acceptance.mjs --telemetry <results.json>   correlate a past run in App Insights
 // Config comes from .env.test written by scripts/configure.sh. Results go to tests/results/.
@@ -66,7 +68,12 @@ async function callApi(env, { correlationId, headers = {}, body } = {}) {
   }
   let json = null;
   try { json = JSON.parse(text); } catch { /* non-JSON */ }
-  return { status: res.status, json, ms: Math.round(performance.now() - t0), correlationHeader: res.headers.get('x-correlation-id') };
+  // Gateway timing headers set by the environment policy (see apim/policies/qa.xml).
+  const num = (h) => { const v = res.headers.get(h); return v == null ? undefined : Number(v); };
+  const gw = res.headers.has('x-poc-pre-backend-ms')
+    ? { mirrorMs: num('x-poc-mirror-dispatch-ms'), preBackendMs: num('x-poc-pre-backend-ms'), totalMs: num('x-poc-gateway-total-ms') }
+    : null;
+  return { status: res.status, json, ms: Math.round(performance.now() - t0), correlationHeader: res.headers.get('x-correlation-id'), gw };
 }
 
 async function receipts(query) {
@@ -105,6 +112,119 @@ class Checks {
 
 const rows = []; // deliverable table rows
 function row(r) { rows.push(r); }
+
+// ---------- burst + paired-override helpers ----------
+const BURST_N = Number(process.env.BURST_COUNT ?? process.env.T07_COUNT ?? 100);
+const BURST_CONC = Number(process.env.BURST_CONCURRENCY ?? process.env.T07_CONCURRENCY ?? 10);
+const id4 = (prefix, i) => `${prefix}${String(i).padStart(4, '0')}`;
+
+function stats(values) {
+  const v = values.filter((x) => Number.isFinite(x));
+  return v.length ? { n: v.length, p50: pct(v, 50), p95: pct(v, 95), max: Math.max(...v) } : null;
+}
+const fmt = (s) => (s ? `p50 ${s.p50} / p95 ${s.p95} / max ${s.max}` : 'n/a');
+
+/** N QA calls with CONC in flight. Returns caller latency and the gateway's own timing split. */
+async function burst(prefix, { n = BURST_N, conc = BURST_CONC, headers = {} } = {}) {
+  const results = new Array(n);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: conc }, async () => {
+      while (next < n) {
+        const i = next++;
+        results[i] = await callApi('QA', { correlationId: id4(prefix, i), headers });
+      }
+    }),
+  );
+  return {
+    n, conc, results,
+    ok: results.filter((r) => r.status === 200 && r.json?.backend === 'QA').length,
+    caller: stats(results.map((r) => r.ms)),
+    preBackend: stats(results.map((r) => r.gw?.preBackendMs)),
+    mirrorDispatch: stats(results.map((r) => r.gw?.mirrorMs)),
+    primaryLeg: stats(results.map((r) => (r.gw ? r.gw.totalMs - r.gw.preBackendMs : NaN))),
+  };
+}
+
+/** Per-backend counts for a burst, waiting until the paired count stops changing. */
+async function burstReceipts(prefix, n, { expectPaired = true, waitMs = 180_000 } = {}) {
+  let rs = [], prev = -1, stable = 0;
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    rs = await receipts({ correlationPrefix: prefix });
+    const q2 = rs.filter((r) => r.backend === 'QA2').length;
+    if (q2 === prev && (q2 >= n || !expectPaired)) { if (++stable >= 2) break; } else stable = 0;
+    prev = q2;
+    await sleep(5_000);
+  }
+  const ids = Array.from({ length: n }, (_, i) => id4(prefix, i));
+  const per = (b) => {
+    const m = new Map();
+    for (const r of rs.filter((x) => x.backend === b)) m.set(r.correlationId, (m.get(r.correlationId) ?? 0) + 1);
+    return { total: [...m.values()].reduce((a, v) => a + v, 0), missing: ids.filter((id) => !m.has(id)).length, duplicates: [...m.values()].filter((v) => v > 1).length };
+  };
+  return { rs, qa: per('QA'), qa2: per('QA2'), otherEnvs: rs.filter((r) => r.backend !== 'QA' && r.backend !== 'QA2').length };
+}
+
+// Healthy-burst baseline, measured once per run after a warm-up so cold start is not counted.
+let baselineCache = null;
+async function baselineBurst() {
+  if (baselineCache) return baselineCache;
+  await burst(`${PREFIX}-warm-`, { n: 20 });
+  baselineCache = await burst(`${PREFIX}-base-`);
+  return baselineCache;
+}
+
+const GATEWAY_P95_LIMIT_MS = 1_000;
+/** Shared assertions: every caller served by QA, gateway never waited on the mirror, latency near baseline. */
+function burstChecks(ck, b, base) {
+  ck.add(`caller successes ${b.ok}/${b.n} (200 from QA)`, b.ok === b.n, `failures: ${b.n - b.ok}`);
+  ck.add('gateway timing headers present', b.preBackend?.n === b.n, `${b.preBackend?.n ?? 0}/${b.n}`);
+  ck.add(`gateway started the primary call without waiting for the mirror (pre-backend p95 < ${GATEWAY_P95_LIMIT_MS} ms)`,
+    b.preBackend && b.preBackend.p95 < GATEWAY_P95_LIMIT_MS, `pre-backend ${fmt(b.preBackend)}; mirror dispatch ${fmt(b.mirrorDispatch)}`);
+  const limit = Math.max(2 * base.caller.p95, base.caller.p95 + 3_000);
+  ck.add(`caller p95 within baseline tolerance (<= ${limit} ms)`, b.caller.p95 <= limit, `degraded ${fmt(b.caller)} vs healthy ${fmt(base.caller)}`);
+}
+
+function setPaired(value) {
+  az(['apim', 'nv', 'update', '-g', E.AZURE_RESOURCE_GROUP, '--service-name', E.QA_APIM_NAME, '--named-value-id', 'qa2-base-url', '--value', value, '-o', 'none']);
+}
+
+/** Point QA2 at `value`, run fn, always restore, then prove mirroring to the real QA2 works again. */
+async function withPairedOverride(value, ck, tag, fn) {
+  const restore = () => { try { setPaired(E.QA2_BASE_URL); } catch (e) { console.error('RESTORE FAILED - run scripts/configure.sh', e.message); } };
+  const onInt = () => { restore(); process.exit(130); };
+  process.once('SIGINT', onInt);
+  try {
+    setPaired(value);
+    await fn();
+  } finally {
+    restore();
+    process.removeListener('SIGINT', onInt);
+  }
+  let restored = false;
+  for (let i = 1; i <= 4 && !restored; i++) {
+    await sleep(15_000);
+    const rid = `${PREFIX}-${tag}-restore-${i}`;
+    await callApi('QA', { correlationId: rid });
+    restored = (await observe(rid, (c) => c.QA2 >= 1, { timeoutMs: 20_000, settleMs: 0 })).c.QA2 >= 1;
+  }
+  ck.add('QA2 mirroring restored afterwards', restored);
+}
+
+/** Named-value changes take a little while to reach the gateway; probe until QA2 stops receiving. */
+async function waitPairedDark(tag) {
+  let last;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    await sleep(attempt === 1 ? 20_000 : 15_000);
+    const cid = `${PREFIX}-${tag}-${attempt}`;
+    last = await callApi('QA', { correlationId: cid });
+    last.cid = cid;
+    last.counts = (await observe(cid, (c) => c.QA >= 1, { settleMs: 10_000 })).c;
+    if (last.counts.QA2 === 0) break;
+  }
+  return last;
+}
 
 // ---------- tests ----------
 async function normalPath(id, primary) {
@@ -153,38 +273,15 @@ T.T03b = {
   async run() {
     const ck = new Checks();
     const dead = `https://qa2-unavailable.invalid/${E.API_PATH}`;
-    const setPaired = (v) =>
-      az(['apim', 'nv', 'update', '-g', E.AZURE_RESOURCE_GROUP, '--service-name', E.QA_APIM_NAME, '--named-value-id', 'qa2-base-url', '--value', v, '-o', 'none']);
-    const restore = () => { try { setPaired(E.QA2_BASE_URL); } catch (e) { console.error('RESTORE FAILED - run scripts/configure.sh', e.message); } };
-    process.once('SIGINT', () => { restore(); process.exit(130); });
-    let last, cid;
-    try {
-      setPaired(dead);
-      // Named-value propagation is not instantaneous; retry until QA2 stops receiving.
-      for (let attempt = 1; attempt <= 4; attempt++) {
-        await sleep(attempt === 1 ? 20_000 : 15_000);
-        cid = `${PREFIX}-t03b-${attempt}`;
-        last = await callApi('QA', { correlationId: cid });
-        const { c } = await observe(cid, (c) => c.QA >= 1, { settleMs: 10_000 });
-        last.counts = c;
-        if (c.QA2 === 0) break;
-      }
+    let last;
+    await withPairedOverride(dead, ck, 't03b', async () => {
+      last = await waitPairedDark('t03b');
       ck.add('QA2 actually unreachable (0 receipts)', last.counts.QA2 === 0, JSON.stringify(last.counts));
       ck.add('caller HTTP 200', last.status === 200, last.status);
       ck.add('caller receives QA response', last.json?.backend === 'QA', last.json?.backend);
       ck.add('QA received exactly one', last.counts.QA === 1, last.counts.QA);
-    } finally {
-      restore();
-    }
-    // Prove the restore worked so later tests are valid.
-    let restored = false;
-    for (let i = 1; i <= 4 && !restored; i++) {
-      await sleep(15_000);
-      const rid = `${PREFIX}-t03b-restore-${i}`;
-      await callApi('QA', { correlationId: rid });
-      restored = (await observe(rid, (c) => c.QA2 >= 1, { timeoutMs: 20_000, settleMs: 0 })).c.QA2 >= 1;
-    }
-    ck.add('QA2 mirroring restored afterwards', restored);
+    });
+    const cid = last?.cid;
     row({ test: 'T03b', requestId: cid, primary: `QA: ${last?.counts?.QA} rcvd`, paired: 'QA2: unreachable (.invalid host)', caller: `${last?.status} backend=${last?.json?.backend}`, latencyMs: last?.ms, isolation: ck.ok ? 'PASS' : 'FAIL' });
     return { ck, data: { latencyMs: last?.ms, note: 'Mirror failure is not surfaced in the APIM pipeline; see telemetry check.' } };
   },
@@ -245,46 +342,20 @@ T.T06 = {
 T.T07 = {
   name: 'Repeated traffic (N requests)',
   async run() {
-    const N = Number(process.env.T07_COUNT ?? 100), CONC = Number(process.env.T07_CONCURRENCY ?? 10);
     const ck = new Checks();
     const prefix = `${PREFIX}-t07-`;
-    const results = new Array(N);
-    let next = 0;
-    await Promise.all(
-      Array.from({ length: CONC }, async () => {
-        while (next < N) {
-          const i = next++;
-          results[i] = await callApi('QA', { correlationId: `${prefix}${String(i).padStart(4, '0')}` });
-        }
-      }),
-    );
-    // Wait for mirror counts to stop changing.
-    let rs = [], prev = -1, stable = 0;
-    const deadline = Date.now() + 180_000;
-    while (Date.now() < deadline) {
-      rs = await receipts({ correlationPrefix: prefix });
-      const q2 = rs.filter((r) => r.backend === 'QA2').length;
-      if (q2 === prev && q2 >= N) { if (++stable >= 2) break; } else stable = 0;
-      prev = q2;
-      await sleep(5_000);
-    }
-    const per = (b) => {
-      const m = new Map();
-      for (const r of rs.filter((x) => x.backend === b)) m.set(r.correlationId, (m.get(r.correlationId) ?? 0) + 1);
-      const ids = results.map((_, i) => `${prefix}${String(i).padStart(4, '0')}`);
-      return { total: [...m.values()].reduce((a, v) => a + v, 0), missing: ids.filter((id) => !m.has(id)).length, duplicates: [...m.values()].filter((v) => v > 1).length };
-    };
-    const ok = results.filter((r) => r.status === 200 && r.json?.backend === 'QA').length;
-    const lat = results.map((r) => r.ms);
-    const qa = per('QA'), qa2 = per('QA2');
-    const latency = { p50: pct(lat, 50), p95: pct(lat, 95), p99: pct(lat, 99), max: Math.max(...lat) };
-    ck.add(`caller successes ${ok}/${N}`, ok === N, `failures: ${N - ok}`);
+    // Cold: deliberately no warm-up, so this shows first-burst behaviour; the split shows where time goes.
+    const b = await burst(prefix);
+    const { qa, qa2, otherEnvs } = await burstReceipts(prefix, b.n);
+    const N = b.n;
+    ck.add(`caller successes ${b.ok}/${N}`, b.ok === N, `failures: ${N - b.ok}`);
     ck.add('QA received each request exactly once', qa.total === N && qa.missing === 0 && qa.duplicates === 0, JSON.stringify(qa));
-    ck.add('UAT/UAT2 untouched', rs.every((r) => r.backend === 'QA' || r.backend === 'QA2'));
+    ck.add('UAT/UAT2 untouched', otherEnvs === 0);
+    ck.add('latency split recorded (caller / gateway pre-backend / primary leg)', true, `caller ${fmt(b.caller)}; pre-backend ${fmt(b.preBackend)}; primary leg ${fmt(b.primaryLeg)}`);
     // Mirror completeness is an observation (best-effort mechanism), reported, not asserted.
     const mirror = { ...qa2, observation: qa2.missing === 0 && qa2.duplicates === 0 ? 'complete' : 'INCOMPLETE - evidence for durable messaging' };
-    row({ test: 'T07', requestId: `${prefix}0000..${String(N - 1).padStart(4, '0')}`, primary: `QA: ${qa.total}/${N}`, paired: `QA2: ${qa2.total}/${N} (missing ${qa2.missing}, dup ${qa2.duplicates})`, caller: `${ok}/${N} OK`, latencyMs: `p50 ${latency.p50} / p95 ${latency.p95} / max ${latency.max}`, isolation: '-' });
-    return { ck, data: { N, concurrency: CONC, callerOk: ok, qa, qa2: mirror, latency } };
+    row({ test: 'T07', requestId: `${prefix}0000..${String(N - 1).padStart(4, '0')}`, primary: `QA: ${qa.total}/${N}`, paired: `QA2: ${qa2.total}/${N} (missing ${qa2.missing}, dup ${qa2.duplicates})`, caller: `${b.ok}/${N} OK`, latencyMs: `caller ${fmt(b.caller)}`, isolation: `gateway pre-backend p95 ${b.preBackend?.p95 ?? 'n/a'}; primary leg p95 ${b.primaryLeg?.p95 ?? 'n/a'}` });
+    return { ck, data: { N, concurrency: b.conc, callerOk: b.ok, qa, qa2: mirror, latency: b.caller, preBackend: b.preBackend, mirrorDispatch: b.mirrorDispatch, primaryLeg: b.primaryLeg } };
   },
 };
 
@@ -321,6 +392,54 @@ T.T09 = {
     ck.add('no backend received anything', ENVS.every((b) => c[b] === 0), JSON.stringify(c));
     row({ test: 'T09', requestId: cid, primary: 'none', paired: 'none', caller: `${r.status}`, latencyMs: r.ms, isolation: ck.ok ? 'PASS (fail closed)' : 'FAIL' });
     return { ck, data: { counts: c } };
+  },
+};
+
+// ---------- isolation under load ----------
+/** Burst while QA2 is degraded via test headers, compared with a healthy burst in the same run. */
+async function degradedBurst(id, headers, pairedLabel) {
+  const ck = new Checks();
+  const base = await baselineBurst();
+  const prefix = `${PREFIX}-${id.toLowerCase()}-`;
+  const b = await burst(prefix, { headers });
+  burstChecks(ck, b, base);
+  const { qa, qa2, otherEnvs } = await burstReceipts(prefix, b.n, { waitMs: 240_000 });
+  ck.add('QA received each request exactly once', qa.total === b.n && qa.missing === 0 && qa.duplicates === 0, JSON.stringify(qa));
+  ck.add('UAT/UAT2 untouched', otherEnvs === 0);
+  ck.add('QA2 degradation actually applied (mirror receipts observed)', qa2.total > 0, JSON.stringify(qa2));
+  row({ test: id, requestId: `${prefix}0000..${String(b.n - 1).padStart(4, '0')}`, primary: `QA: ${qa.total}/${b.n}`, paired: `${pairedLabel}: ${qa2.total}/${b.n} rcvd`, caller: `${b.ok}/${b.n} OK`, latencyMs: `degraded ${fmt(b.caller)} / healthy ${fmt(base.caller)}`, isolation: `${ck.ok ? 'PASS' : 'FAIL'}; gateway pre-backend p95 ${b.preBackend?.p95 ?? 'n/a'}` });
+  return { ck, data: { n: b.n, concurrency: b.conc, healthy: { caller: base.caller, preBackend: base.preBackend }, degraded: { caller: b.caller, preBackend: b.preBackend, mirrorDispatch: b.mirrorDispatch, primaryLeg: b.primaryLeg }, qa, qa2 } };
+}
+
+T.T10 = {
+  name: 'Burst while QA2 is slow (25 s) - caller not held up',
+  run: () => degradedBurst('T10', { 'x-poc-delay': 'QA2:25000' }, 'QA2 delayed 25 s'),
+};
+
+T.T11 = {
+  name: 'Burst while QA2 is failing (503) - caller not affected',
+  run: () => degradedBurst('T11', { 'x-poc-fail': 'QA2' }, 'QA2 returning 503'),
+};
+
+T.T12 = {
+  name: 'Burst while QA2 drops packets (non-routable address) - caller not held up',
+  async run() {
+    const ck = new Checks();
+    const base = await baselineBurst();
+    const prefix = `${PREFIX}-t12-`;
+    let b, probe, rc;
+    // 192.0.2.0/24 is TEST-NET-1 (RFC 5737): never routed, so connections hang instead of being refused.
+    await withPairedOverride('https://192.0.2.1/blackhole', ck, 't12', async () => {
+      probe = await waitPairedDark('t12-probe');
+      ck.add('QA2 actually unreachable (0 receipts)', probe.counts.QA2 === 0, JSON.stringify(probe.counts));
+      b = await burst(prefix);
+      rc = await burstReceipts(prefix, b.n, { expectPaired: false, waitMs: 30_000 });
+    });
+    burstChecks(ck, b, base);
+    ck.add('QA received each request exactly once', rc.qa.total === b.n && rc.qa.missing === 0, JSON.stringify(rc.qa));
+    ck.add('nothing reached QA2 during the burst', rc.qa2.total === 0, JSON.stringify(rc.qa2));
+    row({ test: 'T12', requestId: `${prefix}0000..${String(b.n - 1).padStart(4, '0')}`, primary: `QA: ${rc.qa.total}/${b.n}`, paired: 'QA2: non-routable (192.0.2.1)', caller: `${b.ok}/${b.n} OK`, latencyMs: `degraded ${fmt(b.caller)} / healthy ${fmt(base.caller)}`, isolation: `${ck.ok ? 'PASS' : 'FAIL'}; gateway pre-backend p95 ${b.preBackend?.p95 ?? 'n/a'}` });
+    return { ck, data: { n: b.n, concurrency: b.conc, healthy: { caller: base.caller, preBackend: base.preBackend }, degraded: { caller: b.caller, preBackend: b.preBackend, mirrorDispatch: b.mirrorDispatch, primaryLeg: b.primaryLeg }, qa: rc.qa, qa2: rc.qa2 } };
   },
 };
 

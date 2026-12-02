@@ -21,6 +21,7 @@
     <!-- Buffer the body so the identical payload can go to both primary and mirror. -->
     <set-variable name="mirrorBody" value="@(context.Request.Body != null ? context.Request.Body.As&lt;string&gt;(preserveContent: true) : string.Empty)" />
     <set-variable name="mirrorDispatchUtc" value="@(DateTime.UtcNow.ToString(&quot;o&quot;))" />
+    <set-variable name="mirrorStartMs" value="@(context.Elapsed.TotalMilliseconds)" />
     <!-- Mirror to QA2. mode="new" with an explicit header allow-list: the caller's
          subscription key / Authorization header are NOT forwarded to the paired environment. -->
     <send-one-way-request mode="new">
@@ -53,9 +54,11 @@
       </set-header>
       <set-body>@((string)context.Variables[&quot;mirrorBody&quot;])</set-body>
     </send-one-way-request>
+    <set-variable name="mirrorEndMs" value="@(context.Elapsed.TotalMilliseconds)" />
     <!-- Authoritative primary. Credentials come from the backend entity. -->
     <set-backend-service backend-id="qa-primary" />
     <set-variable name="primaryDispatchUtc" value="@(DateTime.UtcNow.ToString(&quot;o&quot;))" />
+    <set-variable name="preBackendMs" value="@(context.Elapsed.TotalMilliseconds)" />
   </inbound>
   <backend>
     <base />
@@ -64,6 +67,17 @@
     <base />
     <set-header name="x-correlation-id" exists-action="override">
       <value>@((string)context.Variables[&quot;correlationId&quot;])</value>
+    </set-header>
+    <!-- POC timing evidence (no secrets): time spent inside the mirror dispatch, time before the
+         primary call started, and total gateway time. Proves whether the mirror blocks the caller. -->
+    <set-header name="x-poc-mirror-dispatch-ms" exists-action="override">
+      <value>@(((double)context.Variables[&quot;mirrorEndMs&quot;] - (double)context.Variables[&quot;mirrorStartMs&quot;]).ToString(&quot;F0&quot;))</value>
+    </set-header>
+    <set-header name="x-poc-pre-backend-ms" exists-action="override">
+      <value>@(((double)context.Variables[&quot;preBackendMs&quot;]).ToString(&quot;F0&quot;))</value>
+    </set-header>
+    <set-header name="x-poc-gateway-total-ms" exists-action="override">
+      <value>@(context.Elapsed.TotalMilliseconds.ToString(&quot;F0&quot;))</value>
     </set-header>
     <trace source="paired-replication" severity="information">
       <message>@(new JObject(
