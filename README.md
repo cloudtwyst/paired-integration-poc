@@ -46,7 +46,7 @@ infra/            main.bicep, modules/{apim-service,apim-config,keyvault,functio
 apim/policies/    api.xml (fail closed), qa.xml / uat.xml (product policies; same logic, names substituted)
 apim/api/         openapi.yaml (orders/returns, orders/status, orders/acknowledgements)
 src/mock-backend/ Function App (mocks + test console) + local server + unit tests
-tests/            acceptance.mjs (T01–T08) and the *.sh wrappers
+tests/            acceptance.mjs (T01–T12) and the *.sh wrappers
 scripts/          deploy.sh, configure.sh, destroy.sh, lib.sh
 ```
 
@@ -87,6 +87,7 @@ tests/smoke.sh                    # T01 T02
 tests/paired-down-test.sh         # T03a T03b T04 T05  (architecture gate)
 tests/wrong-pair-test.sh          # T06
 tests/load-test.sh                # T07 (T07_COUNT=100 by default)
+tests/isolation-under-load-test.sh  # T10 T11 T12: bursts while QA2 is slow / failing / dropping packets
 tests/run-all.sh                  # everything
 tests/telemetry-check.sh          # a few minutes later: correlate the last run in App Insights
 scripts/destroy.sh                # deletes the RG (only if tagged purpose=paired-integration-poc) and purges APIM
@@ -130,9 +131,17 @@ Configuration lives in the `poc` environment:
 | T04 | QA2 takes 25 s (`x-poc-delay`) | caller latency < baseline p50 + 5 s (observed value recorded) |
 | T05 | QA returns 503 | caller gets 503 with `backend=QA`. QA2 never masquerades. |
 | T06 | Pair isolation | QA traffic only at QA/QA2, UAT traffic only at UAT/UAT2 |
-| T07 | 100 requests, concurrency 10 | 100/100 callers OK, QA exactly once each. Mirror missing/duplicates and latency p50/p95/p99/max **recorded**. |
+| T07 | 100 requests, concurrency 10, cold (no warm-up) | 100/100 callers OK, QA exactly once each. Mirror missing/duplicates **recorded**, and latency split into caller / gateway pre-backend / mirror dispatch / primary leg. |
 | T08 | Same request twice | counts recorded (expected 2 + 2) |
 | T09 | Key that belongs to no environment product | 403. No backend receives anything (fail closed). |
+| T10 | 100-request burst while QA2 takes 25 s | All callers 200 from QA. Gateway pre-backend p95 < 1 s. Caller p95 ≤ max(2 × healthy p95, healthy p95 + 3 s), against a warmed healthy burst in the same run. |
+| T11 | 100-request burst while QA2 returns 503 | Same as T10 |
+| T12 | 100-request burst while QA2 is a non-routable address (`192.0.2.1`, connections hang) | Same as T10, plus 0 receipts at QA2. Named value restored and verified afterwards. |
+
+Isolation under load is measured, not inferred: each environment policy returns
+`x-poc-mirror-dispatch-ms` (time inside `send-one-way-request`), `x-poc-pre-backend-ms` (gateway time
+before the primary call starts) and `x-poc-gateway-total-ms`. If the mirror ever held up the caller,
+the first two would grow with QA2's delay.
 
 Each run writes `tests/results/run-<id>.{json,md}` with the deliverable table: request ID,
 primary target and result, paired target and result, caller result, latency, failure isolation.
@@ -175,12 +184,40 @@ is unchanged in the single-APIM layout; the pipeline re-runs everything, plus T0
 - **Slow paired:** a 25 s QA2 doesn't hold up the caller (T04: 99 ms against a 101 ms baseline).
 - **Mirror completeness:** 100/100 at this volume. It's still best effort; nothing here shows behaviour under a sustained paired outage.
 - **Duplicates:** APIM forwards both copies to primary and paired. Idempotency has to live in each target application, keyed on the business ID.
-- **Open item, T07 tail latency:** under a 10-way concurrent burst, p95 was about 73 s, while single requests take about 100 ms. T04 rules out the mirror as the cause of caller delay. The likely cause is Function App (Y1) scale-out cold starts on the mock backends, but that isn't confirmed. Next step: compare APIM backend duration with Function execution time in App Insights for the T07 IDs.
+### Failure isolation under load (runs `20261202T201959-cd8d` and `20261202T203513-efce`)
+
+Single APIM, 100 requests at concurrency 10 per burst. Run efce passed **13/13**. Run cd8d passed
+12/13; its one failure was a test bug (the T12 prefix also matched its own probe request, so QA counted
+101), fixed in the next commit.
+
+| Test | QA2 condition | Callers OK | Caller p50 / p95 / max (ms) | Gateway pre-backend p95 (ms) | Mirror dispatch max (ms) |
+|---|---|---|---|---|---|
+| Healthy baseline (cd8d / efce) | normal | 100/100 | 101 / 263 / 313 · 106 / 155 / 158 | — | — |
+| **T10** slow 25 s (cd8d / efce) | every mirror held 25 s | 100/100 · 100/100 | 119 / 151 / 641 · 126 / 278 / 414 | 1 · 1 | 5 |
+| **T11** 503 (cd8d / efce) | every mirror rejected | 100/100 · 100/100 | 104 / 305 / 442 · 109 / 334 / 1003 | 1 · 2 | 5 |
+| **T12** non-routable (cd8d / efce) | connections hang | 100/100 · 100/100 | 96 / 387 / 423 · 106 / 331 / 431 | 62 · 44 | 2 |
+
+- **The mirror does not block the caller, under load, for any QA2 failure we can produce.** Time spent
+  inside `send-one-way-request` never exceeded 5 ms, and degraded bursts stayed close to the healthy one.
+
+### T07 tail latency: explained
+
+| Run | Caller p95 | Gateway pre-backend p95 | Mirror dispatch p95 / max | Primary leg p95 |
+|---|---|---|---|---|
+| cd8d | 18 732 | 6 564 | 0 / 30 | 301 |
+| efce | 22 810 | 7 646 | 28 / 51 | 367 |
+
+T07 is the first burst after the gateway has been idle. The slow tail is **not** the mirror (dispatch
+≤ 51 ms) and **not** the backend (primary leg p95 ≤ 367 ms). It sits in the gateway before the request
+reaches the mirror step, and before APIM's own timer starts. That is the Consumption tier scaling out
+the gateway on a cold burst; the warmed bursts in T10–T12 show no tail even with QA2 broken. It would
+affect any API on a cold Consumption gateway, mirrored or not, and does not apply to Standard v2 or
+Premium. The earlier 72 s figures were the same effect.
 
 ## Recommendation
 
 **Provisional: Outcome A (APIM-only) is enough *if* best-effort paired delivery is acceptable.** The
-failure-isolation gate (T03a, T03b, T04) passed. If every transaction must eventually reach
+failure-isolation gate (T03a, T03b, T04) passed, and isolation also held under load (T10–T12). If every transaction must eventually reach
 QA2/UAT2 despite outages, choose Outcome B: APIM cannot provide that, by design.
 
 Decision rule:
